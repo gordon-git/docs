@@ -1,0 +1,110 @@
+---
+title: Run Each Conversation in Its Own Docker Sandboxes Micro-VM
+sidebarTitle: Docker Sandboxes
+description: Keep Agent Canvas on the host while each conversation runs in its own Docker Sandboxes micro-VM with host-mounted workspace and persistence directories.
+icon: microchip
+---
+
+Use the Docker Sandboxes runtime when you want each conversation to run in its own micro-VM. Each micro-VM has its own kernel and filesystem, so the agent is isolated from the host by a hardware boundary instead of sharing the host kernel.
+
+This mode differs from [per-conversation Docker containers](/openhands/usage/agent-canvas/backend-setup/docker-execution), where each conversation runs in a container that shares the host kernel. Here, each conversation gets its own Docker Sandboxes micro-VM, and Agent Canvas and the outer Agent Server stay on the host.
+
+Docker Sandboxes is Docker's product for running AI agents in isolated micro-VMs through the `sbx` CLI. See the [Docker Sandboxes documentation](https://docs.docker.com/ai/sandboxes/) for the sandbox product itself.
+
+## Prerequisites
+
+- The `sbx` CLI installed and on your `PATH`
+- A running local `sandboxd` daemon, with KVM virtualization available on the host
+- A Docker Sandboxes kit for the inner Agent Server, set in `OH_SBX_KIT_REF`
+
+## Start Agent Canvas
+
+Set the conversation runtime and kit reference before starting Agent Canvas:
+
+```bash
+export OH_CONVERSATION_RUNTIME=sbx
+export OH_SBX_KIT_REF=docker.io/<your-namespace>/sbx-openhands-agent-server:latest
+agent-canvas
+```
+
+You can combine these variables with other launcher options. For example, to use another port:
+
+```bash
+OH_CONVERSATION_RUNTIME=sbx \
+OH_SBX_KIT_REF=docker.io/<your-namespace>/sbx-openhands-agent-server:latest \
+agent-canvas --port 9000
+```
+
+The launcher passes these variables to the bundled Agent Server. No separate frontend configuration is required.
+
+`OH_SBX_KIT_REF` accepts a published kit reference or a local kit directory. Point it at the kit directory that ships with the Agent Server when you run from a source checkout.
+
+## How Isolation Works
+
+For each conversation, the outer Agent Server creates a dedicated Docker Sandboxes micro-VM from the kit. The sandbox starts lazily when the conversation first needs it.
+
+- The kit installs the inner Agent Server, and the runtime starts it inside the micro-VM.
+- The inner server runs with `OH_CONVERSATION_RUNTIME=local`, so it runs the agent loop and its own tools inside the micro-VM.
+- Each sandbox has its own kernel, its own generated `OH_SECRET_KEY`, and its own session API key.
+- The outer Agent Server proxies conversation requests to the inner server through the sandbox's published port.
+- Network egress is restricted to the endpoints the kit allows, such as LLM providers, package registries, and GitHub.
+
+No LLM keys are baked into the kit. The outer server forwards the conversation request, including the encrypted LLM configuration, to the inner server, which decrypts it with the per-conversation key.
+
+## Workspace and Persistence
+
+Each sandbox mounts the conversation's host directories, so workspace files and conversation history persist after the sandbox is removed:
+
+- The workspace, which the agent reads and writes. It is also mounted at `/workspace`.
+- The conversation's events directory, which holds conversation history.
+- The per-conversation persistence directory, used as the inner server's home directory.
+- The conversation's worktrees directory, for git worktrees.
+
+The state directories keep their host paths inside the sandbox, so the inner server reads and writes them at the same paths the host uses.
+
+<Warning>
+  The workspace mount gives tools in the sandbox read and write access to that host directory. Point conversations at a dedicated workspace if you do not want the agent to modify existing project files.
+</Warning>
+
+A conversation that is idle for the idle timeout (`OH_CONVERSATION_IDLE_TTL_SECONDS`, 20 minutes by default) has its sandbox removed. The conversation is not lost; its state lives in the host-mounted directories, and resuming it builds a fresh sandbox from disk. Stale sandboxes from a previous Agent Server run are removed when the server starts.
+
+## Verify Isolation
+
+Create a new conversation and ask the agent to run:
+
+```bash
+id
+printf 'PWD=%s\nHOME=%s\n' "$PWD" "$HOME"
+```
+
+The command should report paths inside the micro-VM rather than your host home directory. On the host, list the active sandboxes:
+
+```bash
+sbx ls
+```
+
+The sandbox for your conversation appears in the list.
+
+## Configuration Reference
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `OH_CONVERSATION_RUNTIME` | `local` | Set to `sbx` to run each conversation in its own Docker Sandboxes micro-VM. |
+| `OH_SBX_KIT_REF` | unset | Kit reference for the inner Agent Server. Required when the runtime is `sbx`. |
+| `OH_CONVERSATION_CONTAINER_MEMORY` | `4g` | Memory limit for each sandbox. |
+| `OH_CONVERSATION_CONTAINER_CPUS` | `2.0` | CPU limit for each sandbox, rounded up to whole CPUs. |
+| `OH_CONVERSATION_CONTAINER_STARTUP_TIMEOUT` | `120` | Seconds to wait for a sandbox to become healthy. |
+| `OH_CONVERSATION_IDLE_TTL_SECONDS` | `1200` | Seconds a conversation can be idle before its sandbox is removed. |
+
+## Limitations
+
+- The sbx runtime applies to every conversation on the server. It is not offered in the per-conversation runtime selector.
+- The kit installs the inner Agent Server when the sandbox is created, so each conversation's first start pays that install time.
+- The browser tool needs Chromium, which the base image does not ship. Set `OH_ENABLE_BROWSER=false` or extend the kit to install Chromium.
+- A conversation that needs a network endpoint the kit does not allow requires a kit change.
+
+## Related Guides
+
+- [Run Each Conversation in Its Own Docker Container](/openhands/usage/agent-canvas/backend-setup/docker-execution): container-based per-conversation isolation.
+- [Use Docker with Agent Canvas](/openhands/usage/agent-canvas/backend-setup/docker): run the entire Canvas distribution in Docker.
+- [Docker Sandboxes documentation](https://docs.docker.com/ai/sandboxes/): the micro-VM sandbox product behind this runtime.
